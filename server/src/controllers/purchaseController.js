@@ -37,39 +37,46 @@ export async function createPurchase(req, res) {
     });
   }
 
+  const session = await mongoose.startSession();
+
   try {
-    const existingProduct = await Product.findById(product);
+    let purchase;
+    let updatedProduct;
 
-    if (!existingProduct) {
-      return res.status(404).json({
-        success: false,
-        message: "Product not found.",
-      });
-    }
+    await session.withTransaction(async () => {
+      const existingProduct = await Product.findById(product).session(session);
 
-    const purchase = await Purchase.create({
-      product,
-      productName: existingProduct.name,
-      productSku: existingProduct.sku,
-      supplier: supplier.trim(),
-      quantity,
-      unitPrice,
-      totalAmount: quantity * unitPrice,
+      if (!existingProduct) {
+        const error = new Error("Product not found.");
+        error.status = 404;
+        throw error;
+      }
+
+      updatedProduct = await Product.findByIdAndUpdate(
+        product,
+        { $inc: { stock: quantity } },
+        { returnDocument: "after", session }
+      );
+
+      if (!updatedProduct) {
+        const error = new Error("Product not found.");
+        error.status = 404;
+        throw error;
+      }
+
+      [purchase] = await Purchase.create(
+        [{
+          product,
+          productName: existingProduct.name,
+          productSku: existingProduct.sku,
+          supplier: supplier.trim(),
+          quantity,
+          unitPrice,
+          totalAmount: quantity * unitPrice,
+        }],
+        { session }
+      );
     });
-
-    const updatedProduct = await Product.findByIdAndUpdate(
-      product,
-      { $inc: { stock: quantity } },
-      { new: true }
-    );
-
-    if (!updatedProduct) {
-      return res.status(409).json({
-        success: false,
-        message:
-          "Purchase saved, but the product was not found for the stock update.",
-      });
-    }
 
     return res.status(201).json({
       success: true,
@@ -78,12 +85,21 @@ export async function createPurchase(req, res) {
       product: updatedProduct,
     });
   } catch (error) {
+    if (error.status === 404) {
+      return res.status(404).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     console.error("Create purchase error:", error);
 
     return res.status(500).json({
       success: false,
       message: "Could not complete the purchase. Check the server terminal.",
     });
+  } finally {
+    await session.endSession();
   }
 }
 

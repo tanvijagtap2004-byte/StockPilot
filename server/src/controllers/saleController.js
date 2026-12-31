@@ -35,39 +35,40 @@ export const createSale = async (req, res) => {
       });
     }
 
-    // Reduce stock only if enough is available
-    const updatedProduct = await Product.findOneAndUpdate(
-      { _id: product, stock: { $gte: quantity } },
-      { $inc: { stock: -quantity } },
-      { new: true }
-    );
-
-    if (!updatedProduct) {
-      return res.status(400).json({
-        success: false,
-        message: "Product unavailable or insufficient stock.",
-      });
-    }
-
+    const session = await mongoose.startSession();
     let sale;
 
     try {
-      sale = await Sale.create({
-        product,
-        productName: updatedProduct.name,
-        productSku: updatedProduct.sku,
-        customer: customer.trim(),
-        quantity,
-        unitPrice,
-        totalAmount: quantity * unitPrice,
+      await session.withTransaction(async () => {
+        const updatedProduct = await Product.findOneAndUpdate(
+          { _id: product, stock: { $gte: quantity } },
+          { $inc: { stock: -quantity } },
+          { returnDocument: "after", session }
+        );
+
+        if (!updatedProduct) {
+          const error = new Error(
+            "Product unavailable or insufficient stock."
+          );
+          error.code = "INSUFFICIENT_STOCK";
+          throw error;
+        }
+
+        [sale] = await Sale.create(
+          [{
+            product,
+            productName: updatedProduct.name,
+            productSku: updatedProduct.sku,
+            customer: customer.trim(),
+            quantity,
+            unitPrice,
+            totalAmount: quantity * unitPrice,
+          }],
+          { session }
+        );
       });
-    } catch (error) {
-      // Restore stock if saving the sale fails
-      await Product.updateOne(
-        { _id: product },
-        { $inc: { stock: quantity } }
-      );
-      throw error;
+    } finally {
+      await session.endSession();
     }
 
     return res.status(201).json({
@@ -76,6 +77,13 @@ export const createSale = async (req, res) => {
       data: sale,
     });
   } catch (error) {
+    if (error.code === "INSUFFICIENT_STOCK") {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     console.error("Create sale error:", error);
 
     return res.status(500).json({
